@@ -1,3 +1,3 @@
-from .client import ExplainerClient, Status
+from .client import ExplainerClient, HistoryItem, Status
 
-__all__ = ["ExplainerClient", "Status"]
+__all__ = ["ExplainerClient", "HistoryItem", "Status"]
