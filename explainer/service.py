@@ -2,16 +2,21 @@ import argparse
 import asyncio
 import json
 import logging
+import sys
 import time
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
+
+from sqlalchemy import select
 
 from gemini_client import DEFAULT_MODEL
 from main import explain_presentation
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-UPLOADS_DIR = PROJECT_ROOT / "data" / "uploads"
-OUTPUTS_DIR = PROJECT_ROOT / "data" / "outputs"
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from db import Session, Status, Upload  # noqa: E402
+
 LOGS_DIR = PROJECT_ROOT / "logs" / "explainer"
 
 logger = logging.getLogger("explainer")
@@ -30,58 +35,60 @@ def setup_logging() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
-def uid_of(upload: Path) -> str:
-    """Upload filenames look like '<timestamp>_<uid>_<original filename>'."""
-    return upload.name.split("_", 2)[1]
+def find_pending_uploads() -> list:
+    """Return the pending uploads from the DB, oldest first."""
+    with Session() as session:
+        return list(session.scalars(
+            select(Upload).where(Upload.status == Status.PENDING).order_by(Upload.upload_time, Upload.id)
+        ))
 
 
-def output_path(uid: str) -> Path:
-    return OUTPUTS_DIR / f"{uid}.json"
+def update_upload(upload: Upload) -> None:
+    with Session() as session:
+        session.merge(upload)
+        session.commit()
 
 
-def find_new_uploads() -> list[Path]:
-    """Return the uploads that do not have an output file yet, oldest first."""
-    uploads = sorted(path for path in UPLOADS_DIR.glob("*_*_*") if path.is_file())
-    return [upload for upload in uploads if not output_path(uid_of(upload)).exists()]
-
-
-def write_output(uid: str, content) -> None:
+def write_output(upload: Upload, explanations: list) -> None:
     """Write the output atomically, so the Web API never reads a half-written file."""
-    temp_path = output_path(uid).with_suffix(".tmp")
-    temp_path.write_text(json.dumps(content, indent=2, ensure_ascii=False), encoding="utf-8")
-    temp_path.replace(output_path(uid))
+    upload.output_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = upload.output_path.with_suffix(".tmp")
+    temp_path.write_text(json.dumps(explanations, indent=2, ensure_ascii=False), encoding="utf-8")
+    temp_path.replace(upload.output_path)
 
 
-def process_upload(upload: Path, model: str, timeout: float, concurrency: int) -> None:
-    """Explain one uploaded presentation and save the result in the outputs folder."""
-    uid = uid_of(upload)
-    original_name = upload.name.split("_", 2)[2]
-    logger.info("Processing upload %s (%s)", uid, original_name)
+def process_upload(upload: Upload, model: str, timeout: float, concurrency: int) -> None:
+    """Explain one upload, save its output file and keep its status in the DB up to date."""
+    logger.info("Processing upload %s (%s)", upload.uid, upload.filename)
+    upload.mark_processing()
+    update_upload(upload)
     start = time.perf_counter()
     try:
-        explanations = asyncio.run(explain_presentation(upload, model, timeout, concurrency))
+        explanations = asyncio.run(explain_presentation(upload.upload_path, model, timeout, concurrency))
+        write_output(upload, explanations)
+        upload.mark_done()
         failed = sum(1 for item in explanations if "error" in item)
-        write_output(uid, explanations)
+        if failed:
+            upload.error_message = f"{failed} of {len(explanations)} slides failed, see the explanation for details"
         logger.info("Finished upload %s: %s slides, %s failed, %.1f seconds",
-                    uid, len(explanations), failed, time.perf_counter() - start)
+                    upload.uid, len(explanations), failed, time.perf_counter() - start)
     except Exception as error:
-        write_output(uid, {"error": str(error)})
-        logger.exception("Upload %s failed: %s", uid, error)
+        upload.mark_failed(str(error))
+        logger.exception("Upload %s failed: %s", upload.uid, error)
+    update_upload(upload)
 
 
 def run_forever(interval: float, model: str, timeout: float, concurrency: int) -> None:
-    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-    logger.info("Explainer started, watching %s every %s seconds", UPLOADS_DIR, interval)
+    logger.info("Explainer started, checking the DB for pending uploads every %s seconds", interval)
     while True:
-        for upload in find_new_uploads():
+        for upload in find_pending_uploads():
             process_upload(upload, model, timeout, concurrency)
         time.sleep(interval)
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Explainer service: explains every new upload in the uploads folder.")
-    parser.add_argument("--interval", type=float, default=10, help="seconds to sleep between scans (default: 10)")
+    parser = argparse.ArgumentParser(description="Explainer service: explains every pending upload in the DB.")
+    parser.add_argument("--interval", type=float, default=10, help="seconds to sleep between checks (default: 10)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Gemini model name (default: {DEFAULT_MODEL})")
     parser.add_argument("--timeout", type=float, default=60, help="timeout per request in seconds (default: 60)")
     parser.add_argument("--concurrency", type=int, default=5, help="max requests at the same time (default: 5)")
